@@ -1,5 +1,5 @@
 use crate::{
-    engine::{Settings, image_path},
+    engine::{Settings, group_artwork_paths, image_path},
     rom::{scan, title},
 };
 use anyhow::{Context, Result, bail};
@@ -37,6 +37,7 @@ pub struct ImportPreview {
     pub ambiguous: Vec<AmbiguousImport>,
     pub unmatched: usize,
     pub kept: usize,
+    pub shared_artwork: Vec<(PathBuf, PathBuf)>,
 }
 
 pub fn preview(settings: &[Settings], source_root: &Path) -> Result<ImportPreview> {
@@ -47,21 +48,11 @@ pub fn preview(settings: &[Settings], source_root: &Path) -> Result<ImportPrevie
     let mut result = ImportPreview::default();
     for system in settings {
         let paths = scan(&system.root, &system.extensions)?;
-        let mut outputs = HashMap::new();
-        for rom in paths {
+        let aliases = group_artwork_paths(system, &paths, |rom, owner| {
+            result.shared_artwork.push((rom.to_path_buf(), owner.to_path_buf()));
+        })?;
+        for rom in paths.into_iter().filter(|rom| !aliases.contains_key(rom)) {
             let output = image_path(system, &rom)?;
-            let output_key = if system.onion_images {
-                output.to_string_lossy().to_ascii_lowercase()
-            } else {
-                output.to_string_lossy().into_owned()
-            };
-            if let Some(previous) = outputs.insert(output_key, rom.clone()) {
-                bail!(
-                    "Artwork output collision: {} and {}",
-                    previous.display(),
-                    rom.display()
-                );
-            }
             let keys = match_keys(&rom)?;
             let candidates = find_candidates(&sources, &keys, source_root, &system.system_id);
             match candidates.as_slice() {

@@ -791,20 +791,25 @@ fn onion_local_export_uses_imgs_and_both_lists_without_a_key() {
     image::DynamicImage::new_rgba8(250, 360)
         .save(settings.image_directory().join("Game (USA).png"))
         .unwrap();
-    generate_local_gamelist(settings.clone(), &AtomicBool::new(false), |_| {}).unwrap();
+    fs::write(root.path().join("Game (USA).zip"), b"rom").unwrap();
+    generate_local_gamelist(settings, &AtomicBool::new(false), |_| {}).unwrap();
     for name in ["gamelist.xml", "miyoogamelist.xml"] {
         let bytes = fs::read(root.path().join(name)).unwrap();
         let doc = xmltree::Element::parse(bytes.as_slice()).unwrap();
-        assert_eq!(
-            doc.get_child("game")
-                .unwrap()
-                .get_child("image")
-                .unwrap()
-                .get_text()
-                .unwrap(),
-            "./Imgs/Game (USA).png"
-        );
+        let mut paths = Vec::new();
+        for node in &doc.children {
+            let xmltree::XMLNode::Element(game) = node else {
+                continue;
+            };
+            paths.push(game.get_child("path").unwrap().get_text().unwrap());
+            assert_eq!(
+                game.get_child("image").unwrap().get_text().unwrap(),
+                "./Imgs/Game (USA).png"
+            );
+        }
+        paths.sort();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], "./Game (USA).gba");
+        assert_eq!(paths[1], "./Game (USA).zip");
     }
-    fs::write(root.path().join("Game (USA).zip"), b"rom").unwrap();
-    assert!(generate_local_gamelist(settings, &AtomicBool::new(false), |_| {}).is_err());
 }

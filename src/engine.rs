@@ -161,8 +161,12 @@ fn load_incremental_state(root: &Path) -> Result<IncrementalState> {
 
 fn update_incremental_state(settings: &Settings) -> Result<()> {
     let mut state = IncrementalState::default();
-    for rom in scan(&settings.root, &settings.extensions)? {
-        if image_path(settings, &rom).is_ok_and(|image| image.is_file()) {
+    let paths = scan(&settings.root, &settings.extensions)?;
+    let aliases = group_artwork_paths(settings, &paths, |_, _| {})?;
+    for rom in paths {
+        if image_path(settings, aliases.get(&rom).unwrap_or(&rom))
+            .is_ok_and(|image| image.is_file())
+        {
             state
                 .files
                 .insert(state_key(&settings.root, &rom), fingerprint(&rom)?);
@@ -173,15 +177,21 @@ fn update_incremental_state(settings: &Settings) -> Result<()> {
     Ok(())
 }
 
-fn select_roms(settings: &Settings, all_paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+fn select_roms(
+    settings: &Settings,
+    all_paths: &[PathBuf],
+    aliases: &HashMap<PathBuf, PathBuf>,
+) -> Result<Vec<PathBuf>> {
     let incremental = if settings.only_new_or_changed {
         Some(load_incremental_state(&settings.root)?)
     } else {
         None
     };
     let mut selected = Vec::new();
+    let mut included = std::collections::HashSet::new();
     for rom in all_paths {
-        let missing = !image_path(settings, rom)?.is_file();
+        let owner = aliases.get(rom).unwrap_or(rom);
+        let missing = !image_path(settings, owner)?.is_file();
         let changed = if let Some(state) = &incremental {
             let key = state_key(&settings.root, rom);
             state.files.get(&key) != Some(&fingerprint(rom)?)
@@ -195,30 +205,44 @@ fn select_roms(settings: &Settings, all_paths: &[PathBuf]) -> Result<Vec<PathBuf
         } else {
             true
         } {
-            selected.push(rom.clone());
+            if included.insert(owner) {
+                selected.push(owner.clone());
+            }
         }
     }
     Ok(selected)
 }
 
-fn validate_image_paths(settings: &Settings, paths: &[PathBuf]) -> Result<()> {
-    let mut outputs = HashMap::new();
+pub(crate) fn group_artwork_paths(
+    settings: &Settings,
+    paths: &[PathBuf],
+    mut shared: impl FnMut(&Path, &Path),
+) -> Result<HashMap<PathBuf, PathBuf>> {
+    let mut owners: HashMap<_, PathBuf> = HashMap::new();
+    let mut aliases = HashMap::new();
     for rom in paths {
-        let path = image_path(settings, rom)?;
+        let output = image_path(settings, rom)?;
         let key = if settings.onion_images {
-            path.to_string_lossy().to_lowercase()
+            output.to_string_lossy().to_lowercase().into()
         } else {
-            path.to_string_lossy().into_owned()
+            output.into_os_string()
         };
-        if let Some(previous) = outputs.insert(key, rom) {
-            bail!(
-                "Artwork filename collision: {} and {}. Use separate system folders or disable OnionOS naming",
-                previous.display(),
-                rom.display()
-            );
+        if let Some(owner) = owners.get(&key) {
+            shared(rom, owner);
+            aliases.insert(rom.clone(), owner.clone());
+        } else {
+            owners.insert(key, rom.clone());
         }
     }
-    Ok(())
+    Ok(aliases)
+}
+
+fn log_shared_artwork(emit: &impl Fn(Event), rom: &Path, owner: &Path) {
+    emit(Event::Log(format!(
+        "Shared artwork: {} uses the same image as {}",
+        rom.display(),
+        owner.display(),
+    )));
 }
 
 pub fn find_orphan_artwork(settings: &Settings) -> Result<Vec<PathBuf>> {
@@ -272,11 +296,12 @@ fn write_gamelist(
     settings: &Settings,
     paths: &[PathBuf],
     names: &HashMap<PathBuf, String>,
+    aliases: &HashMap<PathBuf, PathBuf>,
     emit: &impl Fn(Event),
 ) -> Result<()> {
     let mut entries = Vec::new();
     for path in paths {
-        let image = image_path(settings, path)?;
+        let image = image_path(settings, aliases.get(path).unwrap_or(path))?;
         let image = if image.is_file() && image::image_dimensions(&image).is_ok() {
             Some(image)
         } else {
@@ -316,9 +341,11 @@ pub fn generate_local_gamelist(
         bail!("Select an artwork folder");
     }
     let paths = scan(&settings.root, &settings.extensions)?;
-    validate_image_paths(&settings, &paths)?;
+    let aliases = group_artwork_paths(&settings, &paths, |rom, owner| {
+        log_shared_artwork(&emit, rom, owner);
+    })?;
     cancelled(stop)?;
-    write_gamelist(&settings, &paths, &HashMap::new(), &emit)
+    write_gamelist(&settings, &paths, &HashMap::new(), &aliases, &emit)
 }
 
 pub fn import_local_artwork(
@@ -326,6 +353,9 @@ pub fn import_local_artwork(
     stop: &AtomicBool,
     emit: impl Fn(Event),
 ) -> Result<()> {
+    for (rom, owner) in &preview.shared_artwork {
+        log_shared_artwork(&emit, rom, owner);
+    }
     let items = preview.selected_items();
     let unresolved = preview.ambiguous.len()
         - preview
@@ -725,8 +755,10 @@ fn run_with_provider_inner(
         bail!("Allowed dimensions: 1 to 4096");
     }
     let all_paths = scan(&settings.root, &settings.extensions)?;
-    let paths = select_roms(&settings, &all_paths)?;
-    validate_image_paths(&settings, &paths)?;
+    let aliases = group_artwork_paths(&settings, &all_paths, |rom, owner| {
+        log_shared_artwork(emit, rom, owner);
+    })?;
+    let paths = select_roms(&settings, &all_paths, &aliases)?;
     let total = paths.len();
     emit(Event::Log(format!("Found {total} ROMs")));
     let mut stats = DownloadStats {
@@ -745,7 +777,6 @@ fn run_with_provider_inner(
         for (index, path) in paths.iter().enumerate() {
             cancelled(stop)?;
             let arcade_mode = Arc::new(AtomicBool::new(settings.arcade_mode));
-            // Preserve the relative directories AND extension to prevent same-stem collisions.
             let relative = path.strip_prefix(&settings.root)?;
             let output = image_path(&settings, path)?;
             if output.exists() && !settings.overwrite {
@@ -834,7 +865,7 @@ fn run_with_provider_inner(
         Ok(())
     })?;
     if settings.gamelist {
-        write_gamelist(&settings, &all_paths, &stats.names, &emit)?;
+        write_gamelist(&settings, &all_paths, &stats.names, &aliases, emit)?;
     }
     emit(Event::Summary {
         saved: stats.saved,
@@ -957,14 +988,16 @@ mod tests {
                 root.join("Imgs/sub/Game.png")
             );
         }
-        assert!(
-            validate_image_paths(&settings, &[root.join("Game.zip"), root.join("Game.gba")])
-                .is_err()
-        );
-        assert!(
-            validate_image_paths(&settings, &[root.join("Game.zip"), root.join("GAME.gba")])
-                .is_err()
-        );
+        let owner = root.join("Game.zip");
+        let aliases = group_artwork_paths(
+            &settings,
+            &[owner.clone(), root.join("Game.gba"), root.join("GAME.gba")],
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(aliases[&root.join("Game.gba")], owner);
+        assert_eq!(aliases[&root.join("GAME.gba")], owner);
     }
     #[test]
     fn backups_are_unique_and_optional() {
@@ -1005,19 +1038,19 @@ mod tests {
         fs::write(&image, b"existing image").unwrap();
 
         assert_eq!(
-            select_roms(&settings, std::slice::from_ref(&rom)).unwrap(),
+            select_roms(&settings, std::slice::from_ref(&rom), &HashMap::new()).unwrap(),
             vec![rom.clone()]
         );
         update_incremental_state(&settings).unwrap();
         assert!(
-            select_roms(&settings, std::slice::from_ref(&rom))
+            select_roms(&settings, std::slice::from_ref(&rom), &HashMap::new())
                 .unwrap()
                 .is_empty()
         );
 
         fs::write(&rom, b"changed size").unwrap();
         assert_eq!(
-            select_roms(&settings, std::slice::from_ref(&rom)).unwrap(),
+            select_roms(&settings, std::slice::from_ref(&rom), &HashMap::new()).unwrap(),
             vec![rom]
         );
     }
